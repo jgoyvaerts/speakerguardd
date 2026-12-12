@@ -71,9 +71,11 @@
 //!   driver's prepare duration, e.g. AOP back-end firmware round trips).
 //!   Once SETUP finishes, the same pre-prepare beat gets a one-shot handoff
 //!   until the first post-prepare beat: at most [`START_GRACE_NS`] while
-//!   Open (PREPARED), and at most two quanta (`stale_ns - tick_ns`) once
-//!   RUNNING is observed so DMA never runs past the strict heartbeat bound
-//!   (`2 quanta + tick`) without a new beat. Re-entering Setup without a
+//!   Open (PREPARED), and once RUNNING is observed, at most the strict
+//!   heartbeat bound (`2 quanta + tick`) counted from the last tick that saw
+//!   it in Setup/Open (the earliest DMA can have started), so DMA never runs
+//!   past that bound without a new beat, however late the first RUNNING
+//!   tick lands. Re-entering Setup without a
 //!   new beat never resets either deadline, and an already-stale beat
 //!   never arms this grace.
 //! - Open (PREPARED), owned by the engine's process: + grace. The PCM is
@@ -394,6 +396,9 @@ pub struct Observer {
     prepare_beat: Option<(u32, u64)>,
     prepare_handoff_until: Option<u64>,
     prepare_running_since: Option<u64>,
+    /// The last tick that saw the handoff's PCM in Setup/Open: DMA can have
+    /// started right after it, so the running window counts from there.
+    prepare_stopped_ns: u64,
     /// When the current XRUN was first seen.
     xrun_since: Option<u64>,
     granted_at: Option<u64>,
@@ -445,6 +450,7 @@ impl Observer {
             prepare_beat: None,
             prepare_handoff_until: None,
             prepare_running_since: None,
+            prepare_stopped_ns: 0,
             xrun_since: None,
             granted_at: None,
             expected_wiring: None,
@@ -615,7 +621,7 @@ impl Observer {
         let running_window = self
             .quantum
             .filter(|q| (1..=MAX_QUANTUM).contains(q))
-            .map(|q| stale_ns(q, self.rate, self.tick_ns).saturating_sub(self.tick_ns))
+            .map(|q| stale_ns(q, self.rate, self.tick_ns))
             .unwrap_or(0);
 
         let closed = matches!(p, PcmState::Closed);
@@ -696,7 +702,7 @@ impl Observer {
             {
                 let until = *self.prepare_handoff_until.get_or_insert(now_ns.saturating_add(START_GRACE_NS));
                 if self.prepare_running_since.is_some() || now_ns < until {
-                    let run0 = *self.prepare_running_since.get_or_insert(now_ns);
+                    let run0 = *self.prepare_running_since.get_or_insert(self.prepare_stopped_ns);
                     if now_ns.saturating_sub(run0) <= running_window {
                         PREPARE_GRACE_NS
                     } else {
@@ -719,6 +725,9 @@ impl Observer {
                 0
             }
         };
+        if prepare_grace > 0 && matches!(p, PcmState::Setup { .. } | PcmState::Open { .. }) {
+            self.prepare_stopped_ns = now_ns;
+        }
         let start_grace = match p {
             PcmState::Opening => OPENING_GRACE_NS,
             PcmState::Open { .. } => START_GRACE_NS,
@@ -2547,9 +2556,9 @@ mod tests {
         }
     }
 
-    /// After a slow `Setup`, `Running` never runs past the strict two-quantum
-    /// handoff bound without a post-prepare beat (so DMA stays within
-    /// `2 quanta + tick` of real start), and `Open` (`PREPARED`) expires at
+    /// After a slow `Setup`, `Running` without a post-prepare beat ends at the
+    /// strict bound (`2 quanta + tick`) counted from the last `Setup` tick,
+    /// the earliest DMA can have started, and `Open` (`PREPARED`) expires at
     /// `START_GRACE_NS`.
     #[test]
     fn prepare_handoff_keeps_running_within_strict_bound() {
@@ -2578,12 +2587,12 @@ mod tests {
                 assert!(at(&mut o, now, setup), "q={q} setup at {}", now - last);
                 now += TICK;
             }
-            // Transitions to Running with no beat: strictly bounded by 2 quanta.
-            let run0 = now;
-            let two_quanta = stale_ns(q, 48_000, TICK) - TICK;
-            assert!(at(&mut o, run0, run), "q={q} first running tick");
-            assert!(at(&mut o, run0 + two_quanta, run), "q={q} at two_quanta");
-            assert!(!at(&mut o, run0 + two_quanta + 1, run), "q={q} past two_quanta must be stale");
+            // Transitions to Running with no beat: strict from the last Setup tick.
+            let last_setup = now - TICK;
+            let strict = stale_ns(q, 48_000, TICK);
+            assert!(at(&mut o, now, run), "q={q} first running tick");
+            assert!(at(&mut o, last_setup + strict, run), "q={q} at the strict bound");
+            assert!(!at(&mut o, last_setup + strict + 1, run), "q={q} past the strict bound must be stale");
         }
 
         // Hanging in Open (PREPARED) after Setup expires at START_GRACE_NS.
@@ -2600,6 +2609,43 @@ mod tests {
         assert!(!at(&mut o, prep_done + START_GRACE_NS, open));
         // Entering Running after the Open handoff already expired stays stale.
         assert!(!at(&mut o, prep_done + START_GRACE_NS + 1, run));
+    }
+
+    /// A late first `Running` tick cannot stretch the handoff: DMA can start
+    /// right after the last `Setup` sample, so with that sample 12 ms before
+    /// the first `Running` one and two 10 ms ticks after it (512 frames at
+    /// 48 kHz), the tick at 32 ms of possible DMA with no new beat releases
+    /// instead of renewing past the 31,333,333 ns strict bound.
+    #[test]
+    fn prepare_handoff_counts_running_from_the_last_setup_sample() {
+        use crate::lease::{Action, Lease};
+
+        let setup = PcmState::Setup { owner: PID };
+        let run = PcmState::Running { owner: PID };
+        let mut o = Observer::new(7, 48_000, TICK);
+        let mut lease = Lease::default();
+        let (seq, last) = steady(&mut o, run);
+        let old = beat(seq, 512, last - 1);
+        let mut tick = |o: &mut Observer, now: u64, pcm: PcmState| {
+            let obs = o.observe(&mut || now, &mut E(old), &mut P(pcm), &mut S(session(now)));
+            lease.tick(Observation { route_ok: true, amps_ok: true, ..obs })
+        };
+        // Grant on clean steady ticks, then a 100 ms prepare with no beats.
+        assert_eq!(tick(&mut o, last, run), Action::StayReleased);
+        assert_eq!(tick(&mut o, last + 1, run), Action::Renew);
+        let mut setup_t = last;
+        for _ in 0..10 {
+            setup_t += TICK;
+            assert_eq!(tick(&mut o, setup_t, setup), Action::Renew);
+        }
+        let strict = stale_ns(512, 48_000, TICK);
+        assert_eq!(strict, 31_333_333);
+        let first_run = setup_t + 12_000_000;
+        assert_eq!(tick(&mut o, first_run, run), Action::Renew, "delayed first running tick");
+        assert_eq!(tick(&mut o, first_run + TICK, run), Action::Renew);
+        let late = first_run + 2 * TICK;
+        assert!(late - setup_t > strict);
+        assert_eq!(tick(&mut o, late, run), Action::Release, "renewed {} ns after the last Setup", late - setup_t);
     }
 
     /// `Setup` cannot resurrect an already-stale beat, cannot run forever,
